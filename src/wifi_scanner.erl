@@ -90,20 +90,44 @@ main_loop(Port) ->
 
 scanner_init(Interval) ->
     erlang:send_after(3000, self(), do_scan),
-    scanner_loop(Interval, wifi_scanner_cache:new()).
+    scanner_loop(Interval, wifi_scanner_cache:new(), undefined).
 
-scanner_loop(Interval, Cache) ->
+scanner_loop(Interval, Cache, Location) ->
     receive
         do_scan ->
             ScanResults = do_wifi_scan(),
             Cache1 = wifi_scanner_cache:update(ScanResults, Cache),
             wifi_scanner_cache:print(Cache1),
+            spawn_geolocate(ScanResults),
             erlang:send_after(Interval, self(), do_scan),
-            scanner_loop(Interval, Cache1);
+            scanner_loop(Interval, Cache1, Location);
+        {geoloc_result, Result} ->
+            io:format("wifi_scanner: geolocation: ~p~n", [Result]),
+            scanner_loop(Interval, Cache, Result);
         {get_results, From} ->
-            From ! {results, wifi_scanner_cache:to_json_map(Cache)},
-            scanner_loop(Interval, Cache)
+            JsonMap = wifi_scanner_cache:to_json_map(Cache),
+            JsonMap1 = add_location(JsonMap, Location),
+            From ! {results, JsonMap1},
+            scanner_loop(Interval, Cache, Location)
     end.
+
+spawn_geolocate(ScanResults) ->
+    Self = self(),
+    spawn(fun() ->
+        case wifi_scanner_geoloc:geolocate(ScanResults) of
+            {ok, Loc} -> Self ! {geoloc_result, {ok, Loc}};
+            {error, Reason} -> Self ! {geoloc_result, {error, Reason}}
+        end
+    end).
+
+add_location(Map, undefined) ->
+    Map;
+add_location(Map, {ok, #{lat := Lat, lng := Lng, accuracy := Acc}}) ->
+    maps:put(location, #{lat => Lat, lng => Lng, accuracy => Acc}, Map);
+add_location(Map, {error, Reason}) ->
+    maps:put(location, #{error => Reason}, Map);
+add_location(Map, _) ->
+    Map.
 
 %%%===================================================================
 %%% HTTP server — minimal raw TCP socket implementation.
@@ -256,7 +280,7 @@ format_ip(_Other) ->
 
 do_wifi_scan() ->
     io:format("~nwifi_scanner: starting scan...~n"),
-    ScanOpts = [{results, 20}, {show_hidden, true}],
+    ScanOpts = [{results, 14}, {show_hidden, true}],
     case network:wifi_scan(ScanOpts) of
         {ok, {Num, Networks}} ->
             io:format("wifi_scanner: scan complete, found ~p APs, returning ~p~n",
